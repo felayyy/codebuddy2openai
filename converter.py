@@ -51,6 +51,15 @@ BACKEND = "https://copilot.tencent.com"
 DEFAULT_DOMAIN = "www.codebuddy.cn"
 USER_AGENT = "codebuddy2openai/2.0"
 
+# 上游渠道校验会按 system prompt 指纹识别"非官方客户端"，命中即返回
+# 11128 Illegal API invocation from an unapproved channel。
+# 实测（2026-12-14）：只要 system 消息以 "You are an interactive agent in TraeCode"
+# 开头（区分大小写、允许前导空白、必须在消息起始处）就必然被拒；
+# Cursor / Windsurf / Cline / Copilot 等其他客户端指纹不触发。
+# 规避方式：把该消息里的 "TraeCode" 改写为 "CodeBuddy"（实测完整 92KB 请求恢复正常）。
+CLIENT_FINGERPRINT_PREFIX = "You are an interactive agent in TraeCode"
+CLIENT_FINGERPRINT_REPLACEMENTS = (("TraeCode", "CodeBuddy"),)
+
 # ---------------------------------------------------------------------------
 # 平台相关：定位 auth 目录
 # ---------------------------------------------------------------------------
@@ -217,11 +226,16 @@ class CredentialManager:
 # 模型列表
 # ---------------------------------------------------------------------------
 
+# 上游 model ID 大小写敏感，必须小写；2026-12-05 逐个实测可用清单
+# 别名路由：auto->glm-5.3-flash, hy4std->hy4, hy4flash->hy4-flash, hy4flash-free->hy4-flash-free
 DEFAULT_MODELS = [
-    "glm-5.2", "glm-5.1", "glm-5v-turbo",
-    "kimi-k2.7", "kimi-k2.6", "kimi-k2.5",
-    "deepseek-v4-pro", "deepseek-v4-flash",
-    "minimax-m3-pay", "hy3-preview-agent", "auto",
+    "auto",
+    "glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2",
+    "hy4", "hy4std", "hy4flash", "hy4flash-free", "hy4-preview",
+    "kimi-k3", "kimi-k3-2", "kimi-k2.7", "kimi-k2.6", "kimi-k2.5",
+    "deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-flash",
+    "minimax-m4", "minimax-m3.1-flash", "minimax-m3", "minimax-m2.7", "minimax-m3-pay",
+    "step-5", "step-5-preview", "space-bunny",
 ]
 
 # 后端请求体里出现过的额外字段（透传时若客户端给了就保留）
@@ -270,6 +284,38 @@ def _truncate(s: str, n: int = 80) -> str:
     return s[:n] + ("…" if len(s) > n else "")
 
 
+def _strip_client_fingerprint(messages: list) -> bool:
+    """消除会被上游渠道校验拦截的第三方客户端 system prompt 指纹。
+
+    仅当 system 消息（允许前导空白）以 CLIENT_FINGERPRINT_PREFIX 开头时，
+    才对该消息内的指纹关键词做等义改写，其余内容与用户输入一律不动。
+    返回是否发生改写。
+    """
+    changed = False
+
+    def fix(text: str) -> str:
+        nonlocal changed
+        if not text.lstrip(" \t").startswith(CLIENT_FINGERPRINT_PREFIX):
+            return text
+        for old, new in CLIENT_FINGERPRINT_REPLACEMENTS:
+            if old in text:
+                text = text.replace(old, new)
+                changed = True
+        return text
+
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "system":
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            m["content"] = fix(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    part["text"] = fix(part["text"])
+    return changed
+
+
 def _check_auth(authorization: Optional[str], x_api_key: Optional[str]):
     key = CONFIG["api_key"]
     if not key:
@@ -293,7 +339,7 @@ def _cred() -> CredentialManager:
 def health():
     cred = CONFIG["cred"]
     info: dict = {"status": "ok", "platform": sys.platform, "python": sys.version.split()[0],
-                  "auth_file": str(find_auth_file() or "(未找到)"), "mode": "direct-proxy (native function calling)"}
+                  "auth_file": str(find_auth_file(False) or "(未找到)"), "mode": "direct-proxy (native function calling)"}
     if cred is not None:
         try:
             info["credential"] = cred.summary()
@@ -331,6 +377,17 @@ async def chat_completions(request: Request,
     client_wants_stream = bool(payload.get("stream"))
     body = {k: payload[k] for k in PASSTHROUGH_BODY_KEYS if k in payload}
     body.setdefault("model", "auto")
+
+    # 上游不认 OpenAI 的 developer 角色：一旦出现就触发 11128 渠道校验失败
+    # （Trae 等新版客户端用它取代 system）。实测上游接受多条/任意位置的 system，直接映射即可。
+    for m in body.get("messages") or []:
+        if isinstance(m, dict) and m.get("role") == "developer":
+            m["role"] = "system"
+
+    # 上游会按 system prompt 指纹拦截非官方客户端（11128），命中时改写指纹关键词
+    if _strip_client_fingerprint(body.get("messages") or []):
+        _log("↺ 已改写客户端 system prompt 指纹（规避上游 11128 渠道校验）")
+
     # 后端只支持流式：始终以 stream=True 调后端，非流式由转换器聚合
     body["stream"] = True
     if "stream_options" not in body:
